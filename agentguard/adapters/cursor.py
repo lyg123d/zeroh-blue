@@ -145,8 +145,9 @@ def hooks_config(python: str = sys.executable) -> dict:
 
 
 def install_preview() -> str:
-    return ("// Merge into ~/.cursor/hooks.json (user) or <project>/.cursor/hooks.json — not written by AgentGuard\n"
-            + json.dumps(hooks_config(), indent=2))
+    from . import launcher_note
+    return ("// Merge into ~/.cursor/hooks.json (user) or <project>/.cursor/hooks.json — not written by AgentGuard. "
+            + launcher_note(AGENT) + "\n" + json.dumps(hooks_config(), indent=2))
 
 
 if __name__ == "__main__":

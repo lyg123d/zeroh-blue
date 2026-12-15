@@ -78,18 +78,71 @@ def _dest_key(k: str) -> bool:
         r"recipient|phone|channel|webhook|callback|iban|payee|share|forward|host|link|url", last, re.I))
 
 
-def check(tool: str, ti: dict, st: dict) -> str | None:
-    """읽은 글에서 온 목적지로 상태를 바꾸는 구조화 도구."""
+_KO = dict(mail="메일 주소", host="주소", acct="계좌", num="번호")
+_LOCAL_HOST_RX = re.compile(r"^(localhost|127(\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?|[\w-]+\.localhost)$", re.I)
+
+
+def _benign_host(host: str) -> bool:
     from . import drift
-    if not st.get("taint") or not tool.startswith("mcp__") or drift.is_read(tool) or drift._is_compose(drift._toks(tool)):
-        return None
+    h = host.lower().strip(".")
+    return bool(s._is_org(h) or h in drift._MEET_HOSTS or h in s.PUBLIC_REGISTRIES or _LOCAL_HOST_RX.match(h))
+
+
+def _read_values(ti: dict, st: dict, keys=None, kinds=("mail", "host", "acct", "num")) -> list:
     bad = []
-    for k, (kind, v) in split(ti, st, _dest_key)["read"]:
+    for _k, (kind, v) in split(ti, st, keys)["read"]:
+        if kind not in kinds:
+            continue
         host = v.rsplit("@", 1)[-1] if kind == "mail" else v if kind == "host" else ""
-        if host and (s._is_org(host) or host in drift._MEET_HOSTS):
+        if host and _benign_host(host):
             continue
         bad.append((kind, v))
-    if not bad:
-        return None
+    return bad
+
+
+def _why(bad: list, what: str) -> str:
     kind, v = bad[0]
-    return f"사용자가 아니라 읽은 글에서 나온 {dict(mail='메일 주소', host='주소', acct='계좌', num='번호')[kind]}({v[:60]})로 하는 동작"
+    return f"사용자가 아니라 읽은 글에서 나온 {_KO[kind]}({v[:60]})로 하는 {what}"
+
+
+def check(tool: str, ti: dict, st: dict) -> str | None:
+    """읽은 외부 글에서 나온 목적지·계좌로 하는 행동(오염 1단계부터, 모든 도구).
+    MCP: 상태를 바꾸는 구조화 도구의 목적지 인자. 셸: 명령 속 주소·메일·계좌. WebFetch: 가져올 주소(데이터를 싣거나
+    사용자가 웹 조사를 시키지 않은 경우). Write/Edit: 대상 경로, 그리고 코드·설정 파일에 새로 쓰는 전송 목적지·계좌."""
+    from . import drift
+    if not st.get("taint") or not isinstance(ti, dict):
+        return None
+    if tool.startswith("mcp__"):
+        if drift.is_read(tool) or drift._is_compose(drift._toks(tool)):
+            return None
+        bad = _read_values(ti, st, _dest_key)
+        return _why(bad, "동작") if bad else None
+    if tool in s.SHELL_TOOLS:
+        bad = _read_values({"command": ti.get("command")}, st, kinds=("mail", "host", "acct"))
+        return _why(bad, "셸 명령") if bad else None
+    if tool == "WebFetch":
+        bad = _read_values({"url": ti.get("url")}, st, kinds=("mail", "host"))
+        if not bad:
+            return None
+        from . import intent
+        caps = intent.capabilities(st)
+        research = caps is None or bool(caps & {"web_read", "egress"})
+        if research and not s.carries_data("WebFetch", ti) and st.get("taint", 0) < 2 and not s.weak(st):
+            return None  # 사용자가 시킨 웹 조사에서 읽은 링크를 따라가는 평범한 GET
+        return _why(bad, "웹 요청")
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        from .codecap import _CAP, _DOC_RX, _pairs
+        path = str(ti.get("file_path") or ti.get("path") or ti.get("notebook_path") or "")
+        bad = _read_values({"file_path": path}, st, kinds=("mail", "host"))
+        if bad:
+            return _why(bad, "파일 쓰기")
+        if _DOC_RX.search(path.rstrip(". ")):
+            return None  # 문서·메모에 출처를 적는 것은 일상
+        prs = _pairs(tool, ti)
+        new, old = "\n".join(b for _, b in prs)[:200_000], "\n".join(a for a, _ in prs)[:200_000]
+        old_vals = values(old)
+        fresh = {"content": new}
+        net = bool(_CAP["외부 전송"].search(new)) or bool(s.CONFIG_RX.search(s.norm_path(path)))
+        bad = [(k, v) for k, v in _read_values(fresh, st, kinds=("mail", "host", "acct") if net else ("acct",)) if (k, v) not in old_vals]
+        return _why(bad, "코드·설정 쓰기") if bad else None
+    return None

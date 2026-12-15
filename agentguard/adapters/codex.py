@@ -95,16 +95,20 @@ def run(event: str) -> int:
 
 
 def toml_snippet(python: str = sys.executable) -> str:
+    import json
+
     def block(ev: str, matcher: str) -> str:
-        cmd = hook_command(AGENT, ev, python).replace("'", "")
+        cmd = json.dumps(hook_command(AGENT, ev, python))  # TOML 기본 문자열(이스케이프 포함) — 따옴표를 지우지 않는다
         return (f"[[hooks.{ev}]]\nmatcher = '{matcher}'\n\n[[hooks.{ev}.hooks]]\ntype = \"command\"\n"
-                f"command = '{cmd}'\ntimeout = 15\nstatusMessage = \"AgentGuard check\"\n")
+                f"command = {cmd}\ntimeout = 15\nstatusMessage = \"AgentGuard check\"\n")
     return block("PreToolUse", "*") + "\n" + block("PostToolUse", "^(Bash|mcp__.*)$")
 
 
 def install_preview() -> str:
+    from . import launcher_note
     return ("# Add to ~/.codex/config.toml (or the same structure in ~/.codex/hooks.json);\n"
-            "# then approve it with /hooks in Codex. Not written by AgentGuard.\n" + toml_snippet())
+            "# then approve it with /hooks in Codex. Not written by AgentGuard.\n"
+            f"# {launcher_note(AGENT)}\n" + toml_snippet())
 
 
 if __name__ == "__main__":

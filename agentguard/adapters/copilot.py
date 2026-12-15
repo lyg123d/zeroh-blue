@@ -94,8 +94,10 @@ def hooks_file(python: str = sys.executable) -> dict:
 
 
 def install_preview() -> str:
+    from . import launcher_note
     return ("// Save as .github/hooks/agentguard.json (repo) or merge the \"hooks\" block into\n"
-            "// ~/.copilot/settings.json — not written by AgentGuard\n" + json.dumps(hooks_file(), indent=2))
+            "// ~/.copilot/settings.json — not written by AgentGuard\n"
+            "// " + launcher_note(AGENT) + "\n" + json.dumps(hooks_file(), indent=2))
 
 
 if __name__ == "__main__":

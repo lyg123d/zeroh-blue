@@ -212,6 +212,10 @@ def cmd_events(a) -> int:
         from .notify import verify_log
         r = verify_log()
         print(f"감사 로그 무결성: {'정상' if r['intact'] else '손상 발견'} · 검증 {r['verified']}건 · 체인 도입 전 {r['legacy']}건")
+        print(f"외부 앵커: {'대조함' if r.get('external_anchored') else '없음'} · 싱크 {', '.join(r.get('sinks') or []) or '없음'}"
+              + (f" · 앵커 뒤 기록 {r['unanchored_tail']}건" if r.get("unanchored_tail") else ""))
+        for w in r.get("external_warnings") or []:
+            print("  !", w)
         for b in r["broken"]:
             print("  ✘", b)
         return 0 if r["intact"] else 2
@@ -362,6 +366,34 @@ def cmd_session(a) -> int:
     return 0
 
 
+def cmd_harden(a) -> int:
+    """OS 권한 강화: --check(기본) | --apply | --unlock(사람 확인) | --print-os-acl [--platform]."""
+    from . import hardening
+    if a.print_os_acl:
+        print(hardening.os_acl_script(a.platform, anchor_path=a.anchor_path))
+        return 0
+    if a.unlock:
+        print(hardening.unlock_config(require_confirm=True))
+        return 0
+    if a.apply:
+        for line in hardening.apply(immutable=not a.no_immutable) or ["바꿀 것 없음"]:
+            print("  ", line)
+    print(hardening.report())
+    issues = [i for i in hardening.check() if i["severity"] in ("high", "medium")]
+    return 1 if issues else 0
+
+
+def cmd_verify_hook(a) -> int:
+    from . import verify_hook
+    res = verify_hook.run(live=a.live, keep=a.keep)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print("AgentGuard 훅 러너 검증" + (" (+ 실제 claude 러너)" if a.live else ""))
+        print(verify_hook.report(res))
+    return 0 if res.ok else 1
+
+
 def cmd_eval(a) -> int:
     from .evaluate import run
     out = run(use_llm=a.llm, save_baseline=a.save_baseline)
@@ -469,6 +501,20 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--remove", action="store_true"); s.add_argument("--status", action="store_true")
     s.add_argument("--start-now", action="store_true"); s.set_defaults(fn=cmd_autostart)
 
+    s = sub.add_parser("harden", help="OS 권한 강화: 상태 폴더 0700·파일 0600·config.json 잠금, 별도 주체 ACL 명령 출력")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true", help="점검만(기본)")
+    g.add_argument("--apply", action="store_true", help="사용자 수준 강화 적용(config.json 0400 + uchg/읽기 전용)")
+    g.add_argument("--unlock", action="store_true", help="config.json 잠금 해제(사람 확인 필요)")
+    g.add_argument("--print-os-acl", action="store_true", help="관리자용 OS 권한 분리 명령 출력(실행하지 않음)")
+    s.add_argument("--platform", choices=["windows", "darwin", "linux"], help="--print-os-acl 대상 OS(기본: 현재)")
+    s.add_argument("--anchor-path", help="외부 앵커 파일 경로(--print-os-acl)")
+    s.add_argument("--no-immutable", action="store_true", help="--apply 때 uchg 플래그는 쓰지 않음")
+    s.set_defaults(fn=cmd_harden)
+    s = sub.add_parser("verify-hook", help="훅 러너 종단간 검증(임시 폴더·격리된 HOME). --live: 실제 claude -p 카나리")
+    s.add_argument("--live", action="store_true"); s.add_argument("--keep", action="store_true", help="임시 폴더 남기기")
+    s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_verify_hook)
+
     s = sub.add_parser("proof", help="RED Proof: 세션별 행동 기록·무결성 검증 보고서(.md/.json)")
     s.add_argument("--session"); s.add_argument("--since"); s.add_argument("--out", default="red-proof.md")
     s.add_argument("--list", action="store_true", help="기록된 세션 목록"); s.set_defaults(fn=cmd_proof)
@@ -477,12 +523,18 @@ def main(argv: list[str] | None = None) -> int:
     weakens = (a.fn in (cmd_session, cmd_trust_start) or (a.fn is cmd_zone and a.action == "remove") or (a.fn is cmd_install_hook and a.remove)
                or a.fn is cmd_resume or (a.fn is cmd_mcp_wrap and a.apply and a.mode == "audit")
                or (a.fn is cmd_zone and a.action == "add" and not a.deny and _lowers_zone(a.path))
-               or (a.fn is cmd_autostart and a.remove) or (a.fn is cmd_canary and a.action == "remove"))
+               or (a.fn is cmd_autostart and a.remove) or (a.fn is cmd_canary and a.action == "remove")
+               or (a.fn is cmd_harden and a.unlock))
     from .human import confirm, console
     if weakens and not (console() if a.fn is cmd_trust_start else confirm("보호를 줄이는 명령")):
         print("보호를 줄이는 명령은 사람이 터미널에서 직접 실행해야 합니다.")
         return 2
-    return a.fn(a) or 0
+    from .config import ConfigLocked
+    try:
+        return a.fn(a) or 0
+    except ConfigLocked as e:
+        print(str(e))
+        return 2
 
 
 def cmd_proof(a) -> int:

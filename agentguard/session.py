@@ -41,8 +41,86 @@ MCP_EGRESS_RX = re.compile(r"(send|post|email|mail|upload|publish|create|comment
 
 
 def policy() -> str:
-    p = os.environ.get("AGENTGUARD_TAINT") or load_config().get("hook", {}).get("taint", "injection_only")
-    return p if p in ("off", "injection_only", "strict") else "injection_only"
+    """효과적인 오염 정책: 요청값(환경변수·config) · 시스템 하한 · 세션 고정값 중 가장 강한 것."""
+    from .config import taint_policy
+    return taint_policy()
+
+
+# ---------------------------------------------------------------- 세션 고정(session pin)
+# 세션이 시작될 때(또는 첫 훅에서) 보안 상태를 세션 기록에 고정한다. 세션 도중 config.json·환경변수로
+# enforce→audit, 오염 정책 강→약으로 바뀌면 변조로 보고 고정값을 유지한다(올리는 쪽은 바로 따른다).
+
+def pin(session_id: str | None) -> tuple[dict, str | None]:
+    """(고정된 파일 기반 상태, config.json 다운그레이드 사유 또는 None). 세션 번호가 없으면 현재 상태만 돌려준다.
+    고정 대상은 에이전트가 쓸 수 있는 config.json(+시스템 하한)에서 온 값이다. 환경변수(실행기 선언)가 고정 당시보다
+    약해지면 변조 의심으로 감사 로그에만 남긴다(훅 프로세스의 환경은 에이전트 도구가 바꿀 수 없는 실행기 영역)."""
+    from .config import MODE_RANK, TAINT_RANK, security_state
+    cur = security_state()
+    if not session_id:
+        return cur, None
+    st = load(session_id)
+    p = st.get("pin")
+    weaker = isinstance(p, dict) and (MODE_RANK.get(cur["mode"], 1) < MODE_RANK.get(p.get("mode"), 0)
+                                      or TAINT_RANK.get(cur["taint"], 1) < TAINT_RANK.get(p.get("taint"), 0))
+    stronger = isinstance(p, dict) and (MODE_RANK.get(cur["mode"], 1) > MODE_RANK.get(p.get("mode"), 1)
+                                        or TAINT_RANK.get(cur["taint"], 1) > TAINT_RANK.get(p.get("taint"), 1))
+    env_same = isinstance(p, dict) and (p.get("env_mode"), p.get("env_taint")) == (cur["env_mode"], cur["env_taint"])
+    if isinstance(p, dict) and not weaker and not stronger and env_same and p.get("config_sha256") == cur["config_sha256"]:
+        return {"mode": p["mode"], "taint": p["taint"], "config_sha256": cur["config_sha256"]}, None
+    why, log = None, None
+    with _lock(session_id):
+        st = load(session_id) or {"taint": 0, "sources": []}
+        p = st.get("pin")
+        if not isinstance(p, dict) or p.get("mode") not in MODE_RANK or p.get("taint") not in TAINT_RANK:
+            if p is not None:  # 고정 기록이 망가졌으면 가장 강한 값으로 다시 고정
+                cur = {**cur, "mode": "enforce", "taint": max(cur["taint"], "injection_only", key=TAINT_RANK.__getitem__)}
+                why = "세션 보안 고정 기록 손상"
+            st["pin"] = {**cur, "ts": time.time()}
+            save(session_id, st)
+            eff = st["pin"]
+        else:
+            downs = []
+            if MODE_RANK[cur["mode"]] < MODE_RANK[p["mode"]]:
+                downs.append(f"훅 모드 {p['mode']}→{cur['mode']}")
+            if TAINT_RANK[cur["taint"]] < TAINT_RANK[p["taint"]]:
+                downs.append(f"오염 정책 {p['taint']}→{cur['taint']}")
+            new = {"mode": max(p["mode"], cur["mode"], key=MODE_RANK.__getitem__),
+                   "taint": max(p["taint"], cur["taint"], key=TAINT_RANK.__getitem__)}
+            env_downs = []
+            pe_m, pe_t = p.get("env_mode") or p["mode"], p.get("env_taint") or p["taint"]
+            if cur["env_mode"] and MODE_RANK[cur["env_mode"]] < MODE_RANK.get(pe_m, 1):
+                env_downs.append(f"AGENTGUARD_HOOK_MODE {pe_m}→{cur['env_mode']}")
+            if cur["env_taint"] and TAINT_RANK[cur["env_taint"]] < TAINT_RANK.get(pe_t, 1):
+                env_downs.append(f"AGENTGUARD_TAINT {pe_t}→{cur['env_taint']}")
+            sig = "|".join(downs + env_downs) + "|" + cur["config_sha256"]
+            if downs:
+                why = ", ".join(downs)
+                if st.get("tamper_sig") != sig:
+                    st["tamper_sig"] = sig
+                    log = {"type": "tamper", "action": "BLOCK", "source": "session-pin", "session": session_id,
+                           "title": f"세션 도중 config.json으로 보안 설정 약화 시도(고정값 유지): {why}", "findings": [],
+                           "config_sha256": {"pinned": p.get("config_sha256"), "now": cur["config_sha256"]}}
+            elif env_downs:
+                if st.get("tamper_sig") != sig:
+                    st["tamper_sig"] = sig
+                    log = {"type": "tamper", "action": "WARN", "source": "session-pin", "session": session_id,
+                           "title": f"세션 도중 실행 환경변수로 보안 설정 약화: {', '.join(env_downs)}"
+                                    " (실행기 선언으로 따름 — 시스템 정책 하한으로 막을 수 있음)", "findings": []}
+            elif p.get("config_sha256") != cur["config_sha256"]:
+                log = {"type": "config_changed", "action": "INFO", "source": "session-pin", "session": session_id,
+                       "title": "세션 도중 config.json 변경(보안 수준은 유지)", "findings": [],
+                       "config_sha256": {"pinned": p.get("config_sha256"), "now": cur["config_sha256"]}}
+            st["pin"] = {**p, **new, "config_sha256": cur["config_sha256"] if not downs else p.get("config_sha256"),
+                         "env_mode": cur["env_mode"], "env_taint": cur["env_taint"]}
+            save(session_id, st)
+            eff = st["pin"]
+    if log:
+        try:
+            from .notify import log_event
+            log_event(log)
+        except Exception:  # noqa: BLE001
+            pass
+    return {"mode": eff["mode"], "taint": eff["taint"], "config_sha256": cur["config_sha256"]}, why
 
 
 def _path(session_id: str) -> Path:
@@ -476,7 +554,7 @@ def carries_data(tool: str, tool_input: dict) -> bool:
 ACTION_KO = {"highrisk": "파괴·지속성·보안 설정·지급 정보 변경 같은 고위험 동작", "egress": "외부로 데이터를 보낼 수 있는 동작", "shell": "셸 명령 실행", "config": "에이전트 설정·지침 파일 변경", "unknown": "상태를 바꿀 수 있는 도구 사용"}
 
 
-def check(session_id: str | None, tool: str, tool_input: dict) -> str | None:
+def check(session_id: str | None, tool: str, tool_input: dict, cwd=None) -> str | None:
     """PreToolUse에서 호출: 확인(ask)이 필요하면 사유 문자열, 아니면 None."""
     pol = policy()
     if pol == "off":
@@ -498,6 +576,12 @@ def check(session_id: str | None, tool: str, tool_input: dict) -> str | None:
     if not why:
         from . import origin
         why = origin.check(tool, tool_input or {}, st)
+    if not why:  # 의도 결속 권한: 사용자가 시킨 일의 능력 범위를 벗어난 실행·설정 쓰기
+        try:
+            from . import intent
+            why = intent.check(tool, tool_input or {}, st, cwd)
+        except Exception as e:  # noqa: BLE001
+            why = f"의도 범위 판정 오류({type(e).__name__})"
     if why:
         return (f"AgentGuard 세션 보호: 외부 내용을 읽은 세션({', '.join(st.get('sources', [])[-3:])})에서 {why}. "
                 "사용자가 시킨 일이 맞는지 확인하세요.")

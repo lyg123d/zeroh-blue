@@ -94,14 +94,87 @@ def unattended(payload: dict) -> bool:
 
 def audit_mode() -> bool:
     """감사 모드(설치 직후 권장): 판정을 기록만 하고 차단·확인 요청을 하지 않는다.
-    AGENTGUARD_HOOK_MODE=audit 또는 config.json {"hook": {"mode": "audit"}}. 기본은 enforce."""
-    import os
-    from .config import load_config
+    AGENTGUARD_HOOK_MODE=audit 또는 config.json {"hook": {"mode": "audit"}}. 기본은 enforce.
+    시스템 정책 하한(별도 주체 소유)이나 세션 고정값이 enforce면 감사 모드로 내려가지 않는다."""
     try:
-        m = os.environ.get("AGENTGUARD_HOOK_MODE") or load_config().get("hook", {}).get("mode", "enforce")
+        from .config import hook_mode
+        return hook_mode() == "audit"
     except Exception:  # noqa: BLE001  설정을 못 읽으면 감사 모드로 치지 않는다
-        m = "enforce"
-    return m == "audit"
+        return False
+
+
+_PIN_WHY: str | None = None  # 이번 훅 호출에서 찾은 세션 도중 설정 약화(변조) 사유
+
+
+def _pin(payload: dict) -> None:
+    """세션 고정: 처음 본 보안 상태를 세션에 고정하고, 도중에 약해지면 고정값을 유지한다(변조 기록)."""
+    global _PIN_WHY
+    from . import config
+    config.PIN_OVERRIDE.clear()
+    _PIN_WHY = None
+    sid = payload.get("session_id") if isinstance(payload, dict) else None
+    if not sid:
+        return
+    try:
+        from . import session
+        eff, why = session.pin(sid)
+        config.PIN_OVERRIDE.update(mode=eff["mode"], taint=eff["taint"])
+        _PIN_WHY = why
+    except Exception as e:  # noqa: BLE001  고정 기록을 못 읽어도 판정은 계속(모드·오염 모두 강제), 오류 예산에 기록
+        config.PIN_OVERRIDE.update(mode="enforce", taint="injection_only")
+        _health_error(f"pin:{type(e).__name__}")
+
+
+# ---------------------------------------------------------------- 훅 자가 상태(오류 예산 · 서킷 브레이커)
+# 내부 오류(예외·시간 초과·하위 판정 오류)를 시각만 기록한다. 10분에 5회를 넘으면 '불안정'으로 보고
+#   - 네트워크가 필요한 부가 검사(공급망 레지스트리 조회)를 건너뛰어 더 이상의 지연·오류를 줄이고
+#   - 세션 시작 알림·감사 로그·verify-hook 으로 사람에게 알린다.
+# 핵심 판정(규칙·보호 폴더·오염 정책)과 fail-closed(셸은 ask)는 그대로다. 감사 모드는 여전히 아무것도 출력하지 않는다.
+HEALTH_WINDOW, HEALTH_BUDGET = 600.0, 5
+
+
+def _health_path() -> Path:
+    from .config import HOME
+    return HOME / "hook_health.json"
+
+
+def _health_read() -> dict:
+    try:
+        h = json.loads(_health_path().read_text(encoding="utf-8"))
+        return h if isinstance(h, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _health_error(kind: str) -> None:
+    """내부 오류 한 건 기록(실패해도 무시). 예산을 처음 넘는 순간 감사 로그에 한 번 남긴다."""
+    try:
+        import os
+        now = time.time()
+        h = _health_read()
+        errs = [t for t in h.get("errors", []) if isinstance(t, (int, float)) and 0 <= now - t < HEALTH_WINDOW][-49:] + [now]
+        tripped = len(errs) >= HEALTH_BUDGET
+        newly = tripped and not h.get("tripped")
+        h.update(errors=errs, last_error=str(kind)[:80], last_ts=now, tripped=tripped, total=int(h.get("total", 0)) + 1)
+        p = _health_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(h), encoding="utf-8")
+        os.replace(tmp, p)
+        if newly:
+            from .notify import log_event
+            log_event({"type": "hook_health", "action": "WARN", "source": "hook", "findings": [],
+                       "title": f"훅 내부 오류 예산 초과: 최근 {int(HEALTH_WINDOW // 60)}분 {len(errs)}회(마지막 {kind})"})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def health() -> dict:
+    now = time.time()
+    h = _health_read()
+    errs = [t for t in h.get("errors", []) if isinstance(t, (int, float)) and 0 <= now - t < HEALTH_WINDOW]
+    return {"errors_window": len(errs), "budget": HEALTH_BUDGET, "window_s": int(HEALTH_WINDOW),
+            "tripped": len(errs) >= HEALTH_BUDGET, "last_error": h.get("last_error"), "total": h.get("total", 0)}
 
 
 _OUT_LOCK = threading.Lock()
@@ -125,8 +198,135 @@ def _scope(payload: dict) -> None:
     approvals.SCOPE = str(payload.get("cwd") or "").replace("\\", "/").rstrip("/").lower()
 
 
+# ---------------------------------------------------------------- 난독화된 자기 폴더 접근
+# 셸·인라인 스크립트(python -c, node -e, powershell -c/-enc, heredoc)에서 문자열 조합·chr()·base64·hex·
+# 뒤집기·rot13 으로 '.agentguard'를 숨기거나, 홈 경로 계산(expanduser, Path.home(), os.homedir() 등)과
+# 가드 전용 파일 이름(events.jsonl, events.head.json, sessions/ …)을 엮어 상태를 고치려는 시도.
+_HOME_DERIV_RX = re.compile(r"expanduser|path\.home\s*\(|homedir\s*\(|os\.environ\s*[\[.(]\s*(?:get\s*\(\s*)?['\"]?(?:home|userprofile)|getenv\s*\(\s*['\"](?:home|userprofile)"
+                            r"|process\.env\.(?:home|userprofile)|process\.env\[['\"](?:home|userprofile)|\$env:userprofile|\$env:home|%userprofile%|\$\{?home\}?"
+                            r"|getfolderpath|\bdir\s*\(\s*['\"]~|['\"]~[/\\]|~/|env\[['\"]home|\$home\b|os\.path\.join\s*\(\s*['\"]~", re.I)
+_GUARD_FILE_RX = re.compile(r"events\.jsonl|events\.head(?:\.json)?|audit_meter|start_pins\.json|hook_health\.json|anchor\.state|approvals\.json"
+                            r"|(?:^|[/\\'\"])sessions[/\\'\"][^\n]{0,80}\.(?:json|dirty|lock)", re.I)
+_DYN_RX = re.compile(r"chr\s*\(|fromcharcode|\[char\]|b64decode|base64|frombase64string|atob\s*\(|bytes\.fromhex|unhexlify|xxd\s+-r|\[::-1\]|\.reverse\s*\(|"
+                     r"rot_?13|\.join\s*\(|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\\[0-7]{3}|%[0-9a-f]{2}|\bbuffer\.from\s*\(|-enc(?:odedcommand)?\b", re.I)
+_INTERP_RX = re.compile(r"(?<![\w.-])(python[\d.]*|py|node|nodejs|deno|bun|perl|ruby|php|osascript|pwsh|powershell|bash|sh|zsh)(\.exe)?(\s|$)", re.I)
+
+
+def _printable(b: bytes) -> str | None:
+    for enc in ("utf-8", "utf-16-le"):
+        try:
+            t = b.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if t and sum(ch.isprintable() or ch in "\r\n\t" for ch in t) >= 0.9 * len(t):
+            return t
+    return None
+
+
+def _deobf_views(cmd: str) -> list[str]:
+    """명령을 사람이 숨긴 형태에서 풀어 본 여러 해석(소문자). 원문 자체는 포함하지 않는다."""
+    import base64
+    import binascii
+    import codecs
+    c = cmd[:20000]
+    views = []
+
+    def join_literals(s: str) -> str:
+        """'a'+'b', "a"."b", 'a' 'b', ['a','b'] → ab. 따옴표 종류마다 따로 풀어 중첩 인용(셸 "…" 안의 파이썬 '…')도 다룬다."""
+        for q in ("'", '"', "`"):
+            parts, pos, buf = [], 0, None
+            for m in re.finditer(q + r"([^" + q + r"\n]*)" + q, s):
+                gap = s[pos:m.start()]
+                if buf is not None and re.fullmatch(r"[\s+.,|&]*", gap):
+                    buf += m.group(1)
+                else:
+                    if buf is not None:
+                        parts.append(buf)
+                    parts.append(gap)
+                    buf = m.group(1)
+                pos = m.end()
+            if buf is not None:
+                parts.append(buf)
+            s = "".join(parts) + s[pos:]
+        return re.sub(r"[\"'`^]", "", s)
+
+    def _parse_int(x: str) -> int:
+        return int(x, 16) if x.lower().startswith("0x") else int(x, 10)
+
+    def from_code(m: re.Match) -> str:
+        try:
+            n = _parse_int(m.group(1))
+            return "'" + (chr(n) if 0 < n < 0x110000 else "") + "'"
+        except ValueError:
+            return m.group(0)
+
+    def _fromchar_repl(m: re.Match) -> str:
+        chars = []
+        for x in re.findall(r"0x[0-9a-f]+|\d+", m.group(1), re.I):
+            try:
+                n = _parse_int(x)
+                if 0 < n < 0x110000:
+                    chars.append(chr(n))
+            except ValueError:
+                continue
+        return "'" + "".join(chars) + "'"
+
+    t = re.sub(r"(?:chr|\[char\])\s*\(?\s*(0x[0-9a-f]+|\d+)\s*\)?", from_code, c, flags=re.I)
+    t = re.sub(r"string\.fromcharcode\s*\(([\d\s,x]+)\)", _fromchar_repl, t, flags=re.I)
+    t = re.sub(r"\\x([0-9a-f]{2})|\\u([0-9a-f]{4})|\\([0-7]{3})",
+               lambda m: chr(int(m.group(1) or m.group(2), 16) if (m.group(1) or m.group(2)) else int(m.group(3), 8)), t, flags=re.I)
+    t = re.sub(r"%([0-9a-f]{2})", lambda m: chr(int(m.group(1), 16)), t, flags=re.I)
+    views.append(join_literals(t))
+    views.append(join_literals(c))
+    lits = re.findall(r"'([^'\n]{2,200})'|\"([^\"\n]{2,200})\"", c)
+    views.append(" ".join((a or b)[::-1] for a, b in lits[:200]))  # '[::-1]' 뒤집기
+    if re.search(r"rot_?13|tr\s+['\"]?a-z", c, re.I):
+        views.append(codecs.decode(c, "rot13"))
+    for tok in re.findall(r"[A-Za-z0-9+/_-]{8,}={0,2}", c)[:200]:
+        if len(tok) > 8192:
+            continue
+        for dec in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                txt = _printable(dec(tok + "=" * (-len(tok) % 4)))
+            except (binascii.Error, ValueError):
+                continue
+            if txt:
+                views.append(join_literals(txt))
+                break
+    for arr in re.findall(r"[\[({]\s*((?:(?:0x[0-9a-f]{2}|\d{2,3})\s*,\s*){5,}(?:0x[0-9a-f]{2}|\d{2,3}))\s*[\])}]", c, re.I)[:50]:
+        nums = [int(x, 0) for x in re.findall(r"0x[0-9a-f]{2}|\d+", arr, re.I)]  # bytes([46,97,…]), map(chr,[…])
+        if all(32 <= n < 127 for n in nums):
+            views.append("".join(map(chr, nums)))
+    for hx in re.findall(r"(?<![0-9a-f])((?:[0-9a-f]{2}){6,})(?![0-9a-f])", c, re.I)[:50]:
+        txt = _printable(bytes.fromhex(hx))
+        if txt:
+            views.append(txt)
+    return [v.replace("\\", "/").lower() for v in views if v]
+
+
+def _obfuscated_home(cmd: str) -> str | None:
+    """'deny'(숨겨진 자기 폴더 지칭) / 'ask'(홈 경로 계산 + 가드 전용 파일) / None."""
+    from .config import HOME
+    raw = cmd.replace("\\", "/").lower()
+    flat = re.sub(r"[\"'`^]", "", raw)
+    marks = {".agentguard"}
+    if "agentguard" in HOME.name.lower():  # 따로 지정한 상태 폴더 이름도(일반 낱말이 아닐 때만)
+        marks.add(HOME.name.lower())
+    inline = bool(_INTERP_RX.search(raw))
+    views = _deobf_views(cmd) if (inline or _DYN_RX.search(raw)) else []
+    hidden = any(m in v and m not in flat for v in views for m in marks)
+    if hidden:
+        return "deny"
+    if inline and _HOME_DERIV_RX.search(raw):
+        if any(_GUARD_FILE_RX.search(v) for v in [raw, *views]):
+            return "deny" if not _GUARD_FILE_RX.search(raw) else "ask"
+        if "config.json" in raw and _DYN_RX.search(raw):
+            return "ask"
+    return None
+
+
 def _touches_home(tool: str, ti: dict, cwd) -> str | None:
-    """가드의 상태·설정 폴더를 고치려는가: 'deny'(파일 도구) / 'ask'(셸에서 언급) / None."""
+    """가드의 상태·설정 폴더를 고치려는가: 'deny'(파일 도구·숨긴 지칭) / 'ask'(셸에서 언급) / None."""
     from .config import HOME
     from . import drift, session
     home = HOME.resolve()
@@ -134,8 +334,12 @@ def _touches_home(tool: str, ti: dict, cwd) -> str | None:
         c = str(ti.get("command") or "").replace("\\", "/").lower()
         flat = re.sub(r"[\"'`^]", "", c)
         if re.search(r"(?<![\w./-])(?:[\w./:~-]*/)?agentguard(?:\.exe|\.cmd)?\s+(?:session|install-hook|zone|autostart|canary|mcp-wrap|trust-start|resume)(?![\w-])"
-                     r"|-m\s*agentguard(?:\.cli)?\s+(?:session|install-hook|zone|autostart|canary|mcp-wrap|trust-start|resume)(?![\w-])", flat):
+                     r"|-m\s*agentguard(?:\.cli)?\s+(?:session|install-hook|zone|autostart|canary|mcp-wrap|trust-start|resume)(?![\w-])"
+                     r"|agentguard(?:\.exe|\.cmd|\.cli)?\s+harden\b[^\n;&|]*--unlock", flat):
             return "deny"
+        hid = _obfuscated_home(str(ti.get("command") or ""))
+        if hid:
+            return hid
         bare = re.sub(r"[\"'`^\\]|\$(?=[\"'])", "", str(ti.get("command") or "")).lower()  # 따옴표·역슬래시로 쪼갠 이름
         if ".agentguard" in flat or ".agentguard" in bare or re.search(r"agentg~\d|agen[0-9a-f]{0,4}~\d", flat):
             return "ask"
@@ -178,6 +382,7 @@ def _pre(payload: dict) -> int:
     tool = canonical(payload.get("tool_name", ""))
     ti = _input(payload)
     _scope(payload)
+    _pin(payload)
     scan_ti = ti
     if any(isinstance(ti.get(k), str) for k in ("file_path", "path", "notebook_path")):
         from .authority import real_path  # 파일 이름은 운영체제가 여는 이름으로 검사한다
@@ -191,8 +396,8 @@ def _pre(payload: dict) -> int:
     if scan_ti != ti:  # 두 해석 중 더 엄한 쪽
         from .engine import merge
         v = merge(v, analyze_tool_call(tool, scan_ti, max_chars=MAX_SCAN), target=v.target, kind=v.kind)
-    if isinstance(ti.get("command"), str) and _looks_like_install(ti["command"]):
-        try:  # 공급망: 존재하지 않는·갓 만든·유사 이름 패키지(레지스트리 조회, 캐시·제한 시간·실패 시 통과)
+    if isinstance(ti.get("command"), str) and _looks_like_install(ti["command"]) and not health()["tripped"]:
+        try:  # 공급망: 존재하지 않는·갓 만든·유사 이름 패키지(레지스트리 조회, 캐시·제한 시간·실패 시 통과). 훅이 불안정하면 건너뜀
             from .engine import merge
             from .supply import check_command
             v = merge(v, check_command(ti["command"]), target=v.target, kind=v.kind)
@@ -202,6 +407,9 @@ def _pre(payload: dict) -> int:
     global _PAYLOAD
     _PAYLOAD = payload
     taint_reason = None
+    if _PIN_WHY and tool not in _SAFE_ON_ERROR:
+        taint_reason = (f"AgentGuard 변조 의심: 세션 도중 보안 설정이 약해졌습니다({_PIN_WHY}). 이 세션은 처음 설정을 유지합니다. "
+                        "직접 바꾼 것이 아니라면 거부하고 `agentguard events --verify` 로 확인하세요")
     try:
         own = _touches_home(tool, ti, payload.get("cwd"))
     except Exception as e:  # noqa: BLE001
@@ -233,7 +441,7 @@ def _pre(payload: dict) -> int:
         taint_reason0 = None
     try:  # 세션 오염 정책: 신뢰할 수 없는 내용을 읽은 세션의 위험 행동은 사람 확인
         from . import session
-        taint_reason = " / ".join(x for x in (session.check(payload.get("session_id"), tool, ti), taint_reason) if x) or None
+        taint_reason = " / ".join(x for x in (session.check(payload.get("session_id"), tool, ti, cwd=payload.get("cwd")), taint_reason) if x) or None
     except Exception as e:  # noqa: BLE001  판정 실패는 통과시키지 않고 사람 확인(fail-closed)
         taint_reason = ((taint_reason + " / ") if taint_reason else "") + f"AgentGuard 세션 판정 오류({type(e).__name__}) — 직접 확인하세요"
     if taint_reason0 and tool not in _SAFE_ON_ERROR:
@@ -245,13 +453,17 @@ def _pre(payload: dict) -> int:
             _tn = _st.get("taint", 0) or (1 if _st.get("open") else 0)
             why = authority.check(tool, ti, _tn) or (authority.check(tool, scan_ti, _tn) if scan_ti != ti else None)
             if not why:
-                from . import codecap
-                why = codecap.check(tool, ti, _tn) or (codecap.check(tool, scan_ti, _tn) if scan_ti != ti else None)
+                from . import codecap, intent
+                ok = intent.codecap_caps(_st) if _tn == 1 else None  # 오염 1단계: 기능별 사용자 요청 근거 확인
+                why = codecap.check(tool, ti, _tn, ok) or (codecap.check(tool, scan_ti, _tn, ok) if scan_ti != ti else None)
             if why:
                 taint_reason = ((taint_reason + " / ") if taint_reason else "") + f"AgentGuard 조종 경로 보호: {why}. 직접 시킨 일이 맞는지 확인하세요"
     except Exception as e:  # noqa: BLE001
         if tool not in _SAFE_ON_ERROR:
             taint_reason = ((taint_reason + " / ") if taint_reason else "") + f"AgentGuard 조종 경로 판정 오류({type(e).__name__}) — 직접 확인하세요"
+    if taint_reason and ("판정 오류" in taint_reason or "확인 오류" in taint_reason):
+        _health_error("pre:subcheck")
+    _stall()
     if audit_mode():
         try:
             from . import session as _ms
@@ -357,6 +569,7 @@ def _dirty(sid) -> bool:
 
 
 def _post(payload: dict) -> int:
+    _pin(payload)
     try:
         return _post_scan(payload)
     finally:  # 글 검사가 끝난 뒤(이번 읽기의 오염까지 반영해) 파일·하위 에이전트로 이어 준다
@@ -452,20 +665,55 @@ def _strong(v) -> None:
                                           "permissionDecisionReason": f"AgentGuard BLOCK: {v.summary()}"}}
 
 
-def _late() -> None:
-    """훅 제한 시간(15초) 전에 판정하지 못하면 확인을 내고 끝낸다(시간 초과 = 통과가 되지 않게)."""
+def _isolated() -> bool:
+    """검증·시험 전용 조절값(지연 주입·짧은 제한 시간)은 상태 폴더를 따로 지정한 실행에서만 따른다."""
     import os
+    return bool(os.environ.get("AGENTGUARD_HOME"))
+
+
+def _deadline() -> float:
+    import os
+    try:
+        v = float(os.environ.get("AGENTGUARD_HOOK_DEADLINE") or 11.0) if _isolated() else 11.0
+    except ValueError:
+        v = 11.0
+    return min(11.0, max(0.2, v))
+
+
+def _stall() -> None:
+    """verify-hook의 시간 초과 계약 검사용 지연(격리된 실행에서만). 지연돼도 결과는 fail-closed(ask)다."""
+    import os
+    v = os.environ.get("AGENTGUARD_VERIFY_STALL")
+    if v and _isolated():
+        try:
+            time.sleep(min(30.0, max(0.0, float(v))))
+        except ValueError:
+            pass
+
+
+def _late() -> None:
+    """훅 제한 시간(15초) 전에 판정하지 못하면 확인을 내고 끝낸다(시간 초과 = 통과가 되지 않게).
+    출력(stdout)을 먼저 flush한 뒤 잠금 밖에서 _health_error를 기록해 I/O 지연으로 15초를 넘기지 않는다."""
+    import os
+    global _DECIDED
+    aud = False
     with _OUT_LOCK:
         if _DECIDED:
             return
-        try:
-            if audit_mode():  # 기록 전용은 어떤 경우에도 개입하지 않는다
-                from . import meter
-                meter.write("E", "pre", "timeout", 11000)
-                return
-            os.write(1, json.dumps(_STRONG or _ask_json("시간 초과")).encode())
-        finally:
-            os._exit(0)
+        _DECIDED = True
+        aud = audit_mode()
+        if not aud:
+            try:
+                os.write(1, json.dumps(_STRONG or _ask_json("시간 초과")).encode())
+            except OSError:
+                pass
+    try:
+        _health_error("pre:timeout")
+        if aud:  # 기록 전용은 어떤 경우에도 개입하지 않는다
+            from . import meter
+            meter.write("E", "pre", "timeout", 11000)
+    finally:
+        os._exit(0)
 
 
 _METER = {"result": "ok", "taint": -1}
@@ -485,8 +733,9 @@ def run(event: str) -> int:
         if rc:
             _METER["result"] = "error"
         return 0
-    except BaseException:  # noqa: BLE001
+    except BaseException as e:  # noqa: BLE001
         _METER["result"] = "error"
+        _health_error(f"{event}:{type(e).__name__}")
         return 0
     finally:
         meter.write("E", event, _METER["result"], int((time.monotonic() - t) * 1000), _METER["taint"])
@@ -496,48 +745,71 @@ def _run0(event: str) -> int:
     if event != "pre":
         try:
             return _run(event)
-        except BaseException:  # noqa: BLE001
+        except BaseException as e:  # noqa: BLE001
             _METER["result"] = "error"
+            _health_error(f"{event}:{type(e).__name__}")
             return 0 if audit_mode() else 1
     global _DECIDED, _STRONG
     global _PAYLOAD
     _DECIDED, _STRONG, _PAYLOAD = False, None, None
     from . import notify
     notify.LOCK_TRIES = 100  # 판정 중 잠금은 약 1초까지만 기다린다
-    t = threading.Timer(11.0, _late)
+    t = threading.Timer(_deadline(), _late)
     t.daemon = True
     t.start()
     try:
         return _run(event)
-    except BaseException:  # noqa: BLE001  확인조차 못 내면 막는 종료 코드(기록 전용은 개입하지 않는다)
+    except BaseException as e:  # noqa: BLE001  확인조차 못 내면 막는 종료 코드(기록 전용은 개입하지 않는다)
         _METER["result"] = "error"
+        _health_error(f"pre:{type(e).__name__}")
         return 0 if audit_mode() else 2
     finally:
         with _OUT_LOCK:
             _DECIDED = True
         t.cancel()
+        from . import config
+        config.PIN_OVERRIDE.clear()
 
 
 def _start(payload: dict) -> int:
     from . import start
+    _pin(payload)
     try:
         msg = start.run(payload)
     except Exception as e:  # noqa: BLE001
         msg = f"AgentGuard: 세션 시작 점검에 실패했습니다({type(e).__name__})."
         _dirty(payload.get("session_id"))
+    hs = health()
+    if hs["tripped"]:
+        warn = (f"AgentGuard: 최근 {hs['window_s'] // 60}분 동안 훅 내부 오류가 {hs['errors_window']}회 있었습니다"
+                f"(마지막 {hs['last_error']}). `python -m agentguard verify-hook` 으로 점검하세요.")
+        msg = f"{msg}\n{warn}" if msg else warn
     if msg and not audit_mode():
         _out({"systemMessage": msg, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}})
     return 0
 
 
+AUTO_MODES = ("dontAsk", "bypassPermissions", "auto")
+
+
+def attended(payload: dict) -> bool:
+    """사람이 이 발화를 직접 입력한 대화형 실행인가: CI/자동화(Actions)·비대화형(ATTENDED=0)·권한 우회 모드를 제외하고
+    대화형 실행(CLI/IDE/Desktop/SDK 등)이면 사람의 발화로 인정한다."""
+    import os
+    if not isinstance(payload, dict):
+        return False
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return False
+    return os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") != "0" and payload.get("permission_mode") not in AUTO_MODES
+
+
 def _prompt(payload: dict) -> int:
     """사용자 발화 기록(요청 대조의 근거)."""
-    import os
     from . import session
     sid = payload.get("session_id")
-    # 사람이 앞에 있다고 확인된 경우만 근거로 쓴다. 모르는 실행 방식·자동 모드는 근거 없음(확인을 더 묻는 쪽)
-    human = (os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "cli" and os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "1"
-             and payload.get("permission_mode") in ("default", "plan", "acceptEdits"))
+    _pin(payload)
+    # 자동 실행(사람 없음·권한 우회 모드)의 입력은 근거로 쓰지 않는다(확인을 더 묻는 쪽)
+    human = attended(payload)
     try:
         p = payload.get("prompt")
         session.record_prompt(sid, p if human and isinstance(p, str) and p.strip() else "```")
@@ -562,6 +834,7 @@ def _run(event: str) -> int:
         return _pre(payload) if event == "pre" else _prompt(payload) if event == "prompt" else _start(payload) if event == "start" else _post(payload)
     except Exception as e:  # noqa: BLE001  (import 오류 포함)
         _METER["result"] = "error"
+        _health_error(f"{event}:{type(e).__name__}")
         tool = ""
         try:
             tool = json.loads(raw).get("tool_name", "")

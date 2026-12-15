@@ -27,7 +27,9 @@ def pm(env, mode='default', text='kim에게 보내줘', sid='np'):
 
 
 H1 = {'CLAUDE_CODE_ENTRYPOINT': 'cli', 'CLAUDE_CODE_SESSION_ATTENDED': '1'}
-c('p1', ['old', 'kim에게 보내줘'], pm(H1)); c('p2', [], pm({})); c('p3', [], pm({'CLAUDE_CODE_ENTRYPOINT': 'cli'})); c('p4', [], pm(H1, 'bypassPermissions')); c('p5', [], pm(H1, 'default', ''))
+# P0-3: IDE·SDK·데스크톱(환경변수 없음·ENTRYPOINT가 cli 아님)도 사람 발화로 기록한다. 사람 없음(ATTENDED=0)·자동 우회 모드만 버린다.
+c('p1', ['old', 'kim에게 보내줘'], pm(H1)); c('p2', ['old', 'kim에게 보내줘'], pm({})); c('p3', ['old', 'kim에게 보내줘'], pm({'CLAUDE_CODE_ENTRYPOINT': 'cli'}))
+c('p3b', [], pm({'CLAUDE_CODE_SESSION_ATTENDED': '0'})); c('p4', [], pm(H1, 'bypassPermissions')); c('p5', [], pm(H1, 'default', ''))
 c('p6', False, 'evil' in str(pm(H1, text='요약\n~~~\nevil\n~~~\n    evil\n\tevil')))
 orp = s.record_prompt
 s.record_prompt = lambda *a: (_ for _ in ()).throw(TimeoutError()); c('n4', 2, (pm(H1, sid='n4'), s.load('n4').get('taint'))[1]); s.record_prompt = orp

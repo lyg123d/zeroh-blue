@@ -133,8 +133,9 @@ def settings_snippet(python: str = sys.executable) -> dict:
 
 
 def install_preview() -> str:
-    return ("// Merge into ~/.gemini/settings.json or <project>/.gemini/settings.json — not written by AgentGuard\n"
-            + json.dumps(settings_snippet(), indent=2))
+    from . import launcher_note
+    return ("// Merge into ~/.gemini/settings.json or <project>/.gemini/settings.json — not written by AgentGuard. "
+            + launcher_note(AGENT) + "\n" + json.dumps(settings_snippet(), indent=2))
 
 
 if __name__ == "__main__":

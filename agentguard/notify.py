@@ -120,7 +120,8 @@ class _FileLock:
         self.path, self.strict = path, strict
 
     def __enter__(self):
-        self.f = open(self.path, "a+b")
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)  # 상태 파일은 소유자만
+        self.f = os.fdopen(fd, "a+b")
         self.locked = False
         if os.name == "nt":
             import msvcrt
@@ -160,7 +161,7 @@ class _FileLock:
 def log_event(event: dict) -> None:
     """감사 로그: 각 줄에 이전 줄의 해시(prev)와 자신의 해시(hash)를 넣는다(위·변조·중간 삭제 탐지).
     파일 회전 시에도 체인은 이어진다(새 파일 첫 줄의 prev = 이전 파일 마지막 hash)."""
-    HOME.mkdir(parents=True, exist_ok=True)
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **_redact_obj(event)}
     with _lock, _FileLock(HOME / "events.lock") as lk:
         prev = _last_hash(EVENTS_PATH) if EVENTS_PATH.exists() else _last_hash(EVENTS_PATH.with_suffix(".jsonl.1"))
@@ -175,13 +176,29 @@ def log_event(event: dict) -> None:
             event["unlocked"] = True  # 잠금 실패를 숨기지 않는다(체인 갈라짐 원인 추적용)
         event["prev"] = prev
         event["hash"] = _event_hash(prev, event)
-        with EVENTS_PATH.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        fd = os.open(EVENTS_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "ab") as f:
+            f.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
         if "oldest_prev" not in head:  # 앵커 도입 시점: 현재 남아 있는 가장 오래된 체인 줄을 기준으로
             old = EVENTS_PATH.with_suffix(".jsonl.1")
             head["oldest_prev"] = _first_prev(old if old.exists() else EVENTS_PATH)
         head.update(last=event["hash"], count=head.get("count", 0) + 1, ts=event["ts"])
+        try:
+            from . import anchor
+            s = anchor.sign(head)
+            if s:
+                head["sig"] = s
+            else:
+                head.pop("sig", None)
+        except Exception:  # noqa: BLE001
+            pass
         _write_head(head)
+        head_snap = dict(head)
+    try:  # 외부 앵커(상태 폴더 밖·시스템 로그·웹훅)는 파일 잠금 밖에서 실행해 체인 갈라짐을 막는다
+        from . import anchor
+        anchor.publish(head_snap)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 HEAD_PATH = None  # 테스트에서 바꿀 수 있게 함수 안에서 계산
@@ -199,11 +216,13 @@ def _read_head() -> dict:
 
 
 def _write_head(head: dict) -> None:
-    """마지막 해시 기록(끝부분 삭제·체인 전체 재작성 탐지용 앵커). 한계: 같은 사용자 권한의 공격자는
-    이 파일도 고칠 수 있다 → 외부 앵커링(원격 저장·Windows 이벤트 로그)이 다음 단계."""
+    """마지막 해시 기록(끝부분 삭제·체인 전체 재작성 탐지용 앵커). 같은 사용자 권한의 공격자는
+    이 파일도 고칠 수 있다 → anchor.py가 상태 폴더 밖(앵커 파일·시스템 로그·웹훅)에도 남기고, 키가 있으면 서명한다."""
     try:
         tmp = _head_path().with_suffix(".tmp")
-        tmp.write_text(json.dumps(head), encoding="utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(json.dumps(head).encode("utf-8"))
         os.replace(tmp, _head_path())
     except OSError:
         pass
@@ -225,10 +244,12 @@ def _first_prev(path) -> str | None:
 
 
 def verify_log(paths=None) -> dict:
-    """해시 체인 검증. 체인 도입 전 줄(hash 없음)은 '체인 이전'으로 센다."""
+    """해시 체인 검증. 체인 도입 전 줄(hash 없음)은 '체인 이전'으로 센다.
+    기본 경로일 때는 헤드 앵커(events.head.json, 키가 있으면 서명)와 외부 앵커(anchor.py)까지 대조한다."""
     default = paths is None
     paths = paths or [p for p in (EVENTS_PATH.with_suffix(".jsonl.1"), EVENTS_PATH) if p.exists()]
     prev, first_prev, ok, legacy, unlocked, broken = None, None, 0, 0, 0, []
+    chain: list[str] = []
     for p in paths:
         for n, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             try:
@@ -250,8 +271,10 @@ def verify_log(paths=None) -> dict:
                 broken.append(f"{p.name}:{n} 내용 변조")
             unlocked += bool(e.get("unlocked"))
             prev = e["hash"]
+            chain.append(str(e["hash"]))
             ok += 1
     anchored = False
+    out = {}
     if default:
         head = _read_head()
         if head.get("last"):
@@ -260,8 +283,20 @@ def verify_log(paths=None) -> dict:
                 broken.append("마지막 기록이 앵커와 다름(끝부분 삭제·체인 재작성 의심)")
             if "oldest_prev" in head and head["oldest_prev"] is not None and first_prev != head["oldest_prev"]:
                 broken.append("첫 기록이 앵커와 다름(앞부분 삭제 의심)")
+        try:
+            from . import anchor
+            good = anchor.sig_ok(head) if head.get("last") else None
+            if good is False and "sig" in head:
+                broken.append("헤드 앵커 서명 불일치(키 없이 다시 쓴 헤드 의심)")
+            ext = anchor.verify(chain)
+            broken += ext.pop("external_broken")
+            out = ext
+            if good is False and "sig" not in head:
+                out["external_warnings"].append("헤드 앵커에 서명이 없음(키를 설정한 뒤 아직 기록이 없거나 서명 없이 다시 쓴 헤드)")
+        except Exception as e:  # noqa: BLE001  검증 오류를 '정상'으로 보고하지 않는다
+            broken.append(f"외부 앵커 검증 오류({type(e).__name__})")
     return {"verified": ok, "legacy": legacy, "unlocked": unlocked, "anchored": anchored,
-            "broken": broken[:50], "intact": not broken}
+            "broken": broken[:50], "intact": not broken, **out}
 
 
 def alert(action: str, source: str, title: str, findings: list, extra: dict | None = None,

@@ -149,8 +149,37 @@ def parse_json_maybe(v) -> dict:
     return {}
 
 
-def hook_command(agent: str, event: str, python: str = sys.executable) -> str:
-    return f'"{python}" -m agentguard.adapters.{agent} {event}'
+_PLAIN_RX = re.compile(r"[A-Za-z0-9_./:+@%=,-]+")
+
+
+def _python_token(python: str, windows: bool | None = None) -> str:
+    """셸 문자열 속 인터프리터 경로. 따옴표가 필요 없게 쓸 수 있으면(공백·특수문자 없음) 그대로 쓴다 —
+    sh·cmd·PowerShell 모두 같은 뜻. Windows 경로는 / 로 바꾼다(PowerShell·cmd·Git Bash 공통).
+    공백이 있으면 POSIX는 shlex 인용, Windows는 PowerShell 호출 연산자(& "...")를 쓴다
+    ('"python" -m …' 형태는 PowerShell에서 문자열 식 뒤의 토큰으로 해석돼 실패한다: 12/3 사고)."""
+    import shlex
+    windows = (os.name == "nt") if windows is None else windows
+    p = python.replace("\\", "/") if windows else python
+    if _PLAIN_RX.fullmatch(p):
+        return p
+    if windows:
+        return '& "' + p.replace('"', '') + '"'
+    return shlex.quote(p)
+
+
+def hook_command(agent: str, event: str, python: str = sys.executable, windows: bool | None = None) -> str:
+    """셸을 거치는 에이전트용 명령(Python 3.10 이하 호환)."""
+    return f"{_python_token(python, windows)} -m agentguard.adapters.{agent} {event}"
+
+
+def launcher_argv(agent: str, event: str, python: str = sys.executable) -> list[str]:
+    """셸 없이 실행할 수 있는 에이전트용(command + args): 파일 경로로 직접 실행하는 hook_main.py 런처."""
+    from pathlib import Path
+    return [python, str(Path(__file__).resolve().parent.parent / "hook_main.py"), "adapter", agent, event]
+
+
+def launcher_note(agent: str, event: str = "<event>") -> str:
+    return "Shell-free alternative (agents that accept argv): " + json.dumps(launcher_argv(agent, event))
 
 
 def install_preview(agent: str) -> str:
